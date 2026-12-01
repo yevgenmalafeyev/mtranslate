@@ -270,7 +270,7 @@ struct FooterView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(job.model.title)
+            Text(job.engine.label)
             if job.fromCache { Label("cached", systemImage: "clock.arrow.circlepath") }
             if let e = job.elapsed { Text(String(format: "%.1fs", e)) }
             if let r = job.rateNote { Text(r).foregroundStyle(.orange) }

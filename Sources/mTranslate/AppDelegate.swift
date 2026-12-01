@@ -26,12 +26,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         trigger.start()
         configurePool(SettingsStore.shared.s)
+        // Find out which AI tools work (installed, logged in, answering).
+        ProviderMonitor.shared.refresh()
 
         SettingsStore.shared.onChange = { [weak self] old, new in
             guard let self else { return }
             if old.triggerMode != new.triggerMode || old.doublePressMs != new.doublePressMs { self.trigger.start() }
             if old.launchAtLogin != new.launchAtLogin { LoginItem.set(new.launchAtLogin) }
             if old.keepWarmMinutes != new.keepWarmMinutes || old.model != new.model { self.configurePool(new) }
+            // Warm Claude processes aren't needed while Codex answers.
+            if old.provider != new.provider { Task { await ClaudePool.shared.closeAll() } }
+            if old.model != new.model || old.codexModel != new.codexModel || old.codexEffort != new.codexEffort {
+                ProviderMonitor.shared.settingsChanged()
+            }
         }
 
         // First run: register login item if installed in an Applications folder.

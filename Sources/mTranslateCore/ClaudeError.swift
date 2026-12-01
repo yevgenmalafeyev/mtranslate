@@ -1,8 +1,9 @@
 import Foundation
 
+/// A failed AI request (Claude or Codex; the name is historical).
 public enum ClaudeError: Error, Equatable, Sendable, LocalizedError {
-    case cliNotFound
-    case notLoggedIn
+    case cliNotFound(AIProvider)
+    case notLoggedIn(AIProvider)
     case rateLimited(resetsAt: Date?)
     case timeout
     case malformedOutput
@@ -10,22 +11,24 @@ public enum ClaudeError: Error, Equatable, Sendable, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .cliNotFound:
+        case .cliNotFound(.claude):
             "Claude CLI not found. Install Claude Code so that `claude` is in ~/.local/bin, /opt/homebrew/bin or /usr/local/bin."
-        case .notLoggedIn:
-            "Claude CLI is not logged in. Run `claude` in Terminal and log in."
+        case .cliNotFound(.codex):
+            "Codex CLI not found. Install it (`brew install codex` or `npm i -g @openai/codex`) so that `codex` is in /opt/homebrew/bin, /usr/local/bin or ~/.local/bin."
+        case .notLoggedIn(let p):
+            "\(p.shortName) CLI is not logged in (or its login expired). \(p.loginHint)"
         case .rateLimited(let d):
             if let d {
-                "Claude usage limit reached. Resets \(d.formatted(date: .abbreviated, time: .shortened))."
+                "AI usage limit reached. Resets \(d.formatted(date: .abbreviated, time: .shortened))."
             } else {
-                "Claude usage limit reached."
+                "AI usage limit reached."
             }
         case .timeout:
-            "Claude took too long to answer."
+            "The AI took too long to answer."
         case .malformedOutput:
-            "Claude's answer could not be parsed."
+            "The AI's answer could not be parsed."
         case .failed(let status, let detail):
-            "Claude CLI failed (exit \(status)). \(detail)"
+            "AI CLI failed (exit \(status)). \(detail)"
         }
     }
 
@@ -36,11 +39,17 @@ public enum ClaudeError: Error, Equatable, Sendable, LocalizedError {
         }
     }
 
+    /// True when the tool itself can't be used (missing or logged out), as opposed to one request failing.
+    public var isUnavailable: Bool { !isRetryable }
+
     /// Classify a failure from exit status plus stderr / result text.
-    public static func classify(status: Int32, text: String) -> ClaudeError {
+    public static func classify(status: Int32, text: String, provider: AIProvider = .claude) -> ClaudeError {
         let t = text.lowercased()
-        if t.contains("not logged in") || t.contains("/login") || t.contains("invalid api key") || t.contains("oauth token") {
-            return .notLoggedIn
+        let loginMarks = ["not logged in", "/login", "invalid api key", "oauth token", "codex login",
+                          "401 unauthorized", "refresh token", "refresh_token", "token_expired", "token expired",
+                          "token could not be refreshed", "please log in", "sign in again"]
+        if loginMarks.contains(where: t.contains) {
+            return .notLoggedIn(provider)
         }
         if t.contains("rate limit") || t.contains("usage limit") || t.contains("limit reached") || t.contains("rate_limit") || t.contains("hit your limit") {
             return .rateLimited(resetsAt: nil)

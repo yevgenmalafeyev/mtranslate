@@ -6,8 +6,7 @@ struct SettingsView: View {
     @Bindable private var store = SettingsStore.shared
     @State private var pexelsKey = SettingsStore.shared.pexelsKey ?? ""
     @State private var pixabayKey = SettingsStore.shared.pixabayKey ?? ""
-    @State private var claudeTest = ""
-    @State private var testing = false
+    private var monitor = ProviderMonitor.shared
 
     var body: some View {
         TabView {
@@ -71,15 +70,28 @@ struct SettingsView: View {
 
     private var translation: some View {
         Form {
-            Section("Translation") {
-                Picker("Model", selection: $store.s.model) {
-                    ForEach(ClaudeModel.allCases) { Text($0.title).tag($0) }
+            Section("AI engine") {
+                ForEach(AIProvider.allCases) { p in ProviderRow(provider: p, monitor: monitor) }
+                HStack {
+                    Text(activeNote).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(monitor.isChecking ? "Checking…" : "Check again") { monitor.refresh() }
+                        .disabled(monitor.isChecking)
                 }
+            }
+
+            Section("Translation") {
                 Picker("Hide words known at level", selection: $store.s.level) {
                     ForEach(CEFRLevel.allCases) { Text($0.rawValue).tag($0) }
                 }
                 Toggle("Stream text as it arrives", isOn: $store.s.streaming)
                 Toggle("Prefetch all tabs in parallel (≈5× more usage)", isOn: $store.s.prefetchAll)
+            }
+
+            Section("Claude") {
+                Picker("Model", selection: $store.s.model) {
+                    ForEach(ClaudeModel.allCases) { Text($0.title).tag($0) }
+                }
                 Stepper(store.s.keepWarmMinutes == 0 ? "Keep Claude warm: off (cold start every time)"
                                                      : "Keep Claude warm for \(store.s.keepWarmMinutes) min after last use",
                         value: $store.s.keepWarmMinutes, in: 0...60, step: 5)
@@ -87,21 +99,42 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            Section("Claude CLI") {
-                HStack {
-                    // Shown, not configurable: a stored path could be changed by any program.
-                    Text(verbatim: Tools.claude.map { "Using \($0.path)" } ?? "claude not found in ~/.local/bin, /opt/homebrew/bin or /usr/local/bin")
-                        .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                        .lineLimit(2).truncationMode(.middle)
-                    Spacer()
-                    Button(testing ? "Testing…" : "Test") { test() }.disabled(testing)
+            Section("ChatGPT (Codex)") {
+                Picker("Reasoning effort", selection: $store.s.codexEffort) {
+                    ForEach(CodexEffort.allCases) { Text($0.title).tag($0) }
                 }
-                if !claudeTest.isEmpty {
-                    Text(claudeTest).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                LabeledContent("Model") {
+                    TextField("", text: $codexModel, prompt: Text("Codex default"))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 220)
+                        .onSubmit(saveCodexModel)
+                        .onChange(of: codexModel) { saveCodexModel() }
                 }
+                Text("Codex answers in one piece (no streaming) and starts slower than Claude; low effort is fastest. Leave the model empty to use Codex's default, or enter a name such as gpt-5.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+        .onAppear { if !monitor.isChecking, monitor.states.values.contains(.unknown) { monitor.refresh() } }
+    }
+
+    @State private var codexModel = SettingsStore.shared.s.codexModel
+
+    private func saveCodexModel() {
+        let clean = AppSettings.cleanModelName(codexModel)
+        if clean == codexModel || codexModel.isEmpty { store.s.codexModel = clean }
+    }
+
+    private var activeNote: String {
+        let active = monitor.active
+        let preferred = store.s.provider
+        if monitor.isChecking { return "Using \(active.shortName) while checking…" }
+        if monitor.bothReady { return "Both work: requests go to the selected one." }
+        if active != preferred, monitor.state(active).isReady {
+            return "Using \(active.shortName): \(preferred.shortName) is not available."
+        }
+        if !monitor.state(active).isReady { return "No AI tool works yet: install Claude Code or Codex and log in." }
+        return "Using \(active.shortName)."
     }
 
     private var images: some View {
@@ -123,31 +156,6 @@ struct SettingsView: View {
 
         }
         .formStyle(.grouped)
-    }
-
-    private func test() {
-        testing = true
-        claudeTest = ""
-        let model = store.s.model
-        Task {
-            defer { testing = false }
-            guard let bin = Tools.claude else {
-                claudeTest = ClaudeError.cliNotFound.localizedDescription
-                return
-            }
-            let started = Date()
-            var text = ""
-            do {
-                let req = ClaudeRequest(model: model, system: "Reply with exactly: OK", user: "ping")
-                for try await ev in ClaudeRunner().stream(req) {
-                    if case .text(let t) = ev { text += t }
-                    if case .result(true, let m) = ev { throw ClaudeError.classify(status: 1, text: m ?? "") }
-                }
-                claudeTest = "✓ \(bin.path) answered “\(text.trimmingCharacters(in: .whitespacesAndNewlines))” in \(String(format: "%.1f", Date().timeIntervalSince(started)))s"
-            } catch {
-                claudeTest = "✗ " + ((error as? ClaudeError)?.localizedDescription ?? error.localizedDescription)
-            }
-        }
     }
 }
 
@@ -255,6 +263,57 @@ struct KeyField: View {
             case .rejected(let why), .unreachable(let why):
                 check = .invalid(why)
             }
+        }
+    }
+}
+
+/// One AI tool: select it (when it works) and see whether it is installed, logged in and answering.
+struct ProviderRow: View {
+    let provider: AIProvider
+    let monitor: ProviderMonitor
+    @Bindable private var store = SettingsStore.shared
+
+    var body: some View {
+        let state = monitor.state(provider)
+        let selected = monitor.active == provider
+        HStack(alignment: .top, spacing: 8) {
+            Button {
+                store.s.provider = provider
+            } label: {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+            }
+            .buttonStyle(.borderless)
+            // Picking is possible once it is known to work; the default is Claude.
+            .disabled(!state.isReady)
+            .help(state.isReady ? "Use \(provider.shortName)" : "\(provider.shortName) can't be used right now")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(provider.title)
+                Text(verbatim: state.summary(provider))
+                    .font(.caption).foregroundStyle(color(state))
+                    .textSelection(.enabled)
+                    .lineLimit(3).truncationMode(.middle)
+            }
+            Spacer()
+            icon(state).frame(width: 18)
+        }
+    }
+
+    private func color(_ s: ProviderState) -> Color {
+        switch s {
+        case .ready, .checking, .unknown: .secondary
+        case .notInstalled: .secondary
+        case .notLoggedIn, .unusable: .orange
+        }
+    }
+
+    @ViewBuilder private func icon(_ s: ProviderState) -> some View {
+        switch s {
+        case .checking: ProgressView().controlSize(.small)
+        case .ready: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+        case .notLoggedIn, .unusable: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        case .notInstalled: Image(systemName: "minus.circle").foregroundStyle(.secondary)
+        case .unknown: Color.clear
         }
     }
 }

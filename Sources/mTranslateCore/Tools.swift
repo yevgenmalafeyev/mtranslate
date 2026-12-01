@@ -1,10 +1,10 @@
 import Foundation
 
-/// Locates and starts the local `claude` command-line tool.
+/// Locates and starts the local AI command-line tools (`claude`, `codex`).
 ///
-/// The tool is looked up only in a fixed list of install locations: never through a setting, a shell or
+/// A tool is looked up only in a fixed list of install locations: never through a setting, a shell or
 /// the inherited PATH, because any program can change those. And it is always started without this app's
-/// privacy permissions (see `disclaim`), so even a fake `claude` planted in one of those folders cannot
+/// privacy permissions (see `disclaim`), so even a fake `claude` or `codex` planted in one of those folders cannot
 /// read the keyboard through this app's Input Monitoring permission.
 public enum Tools {
     static let searchPaths: [String] = {
@@ -25,6 +25,26 @@ public enum Tools {
     }
 
     public static var claude: URL? { find("claude") }
+    public static var codex: URL? { find("codex") }
+    public static func find(_ provider: AIProvider) -> URL? { find(provider.command) }
+
+    /// Runs a tool to the end and returns its exit status and output (each capped at 1 MB).
+    /// Used for short checks such as `codex login status`.
+    public static func run(_ tool: URL, _ args: [String], input: Data? = nil,
+                           timeout: TimeInterval) async throws -> (status: Int32, out: String, err: String) {
+        let out = StderrBuffer(limit: 1 << 20), err = StderrBuffer(limit: 1 << 20)
+        return try await withCheckedThrowingContinuation { cont in
+            do {
+                let child = try start(tool, args, timeout: timeout,
+                                      onOutput: { out.append($0) }, onError: { err.append($0) },
+                                      onExit: { cont.resume(returning: ($0, out.text, err.text)) })
+                if let input { child.write(input) }
+                child.closeInput()
+            } catch {
+                cont.resume(throwing: error)
+            }
+        }
+    }
 
     /// Only what the tool needs; the rest of this app's environment is not passed on
     /// (it could carry e.g. an API endpoint override set by another program via `launchctl setenv`).

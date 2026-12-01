@@ -6,6 +6,35 @@ public enum ClaudeModel: String, Codable, CaseIterable, Sendable, Identifiable {
     public var title: String { rawValue.capitalized }
 }
 
+/// Which local AI command-line tool answers the requests.
+public enum AIProvider: String, Codable, CaseIterable, Sendable, Identifiable {
+    case claude, codex
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .claude: "Claude (Claude Code)"
+        case .codex: "ChatGPT (Codex CLI)"
+        }
+    }
+    public var shortName: String { self == .claude ? "Claude" : "Codex" }
+    /// The command's file name, looked up in `Tools.searchPaths`.
+    public var command: String { rawValue }
+    public var loginHint: String {
+        switch self {
+        case .claude: "Run `claude` in Terminal and log in."
+        case .codex: "Run `codex login` in Terminal."
+        }
+    }
+    public var other: AIProvider { self == .claude ? .codex : .claude }
+}
+
+/// How long Codex may think before answering. Translation needs little; lower is much faster.
+public enum CodexEffort: String, Codable, CaseIterable, Sendable, Identifiable {
+    case low, medium, high
+    public var id: String { rawValue }
+    public var title: String { rawValue.capitalized }
+}
+
 public enum CEFRLevel: String, Codable, CaseIterable, Sendable, Identifiable {
     case A2, B1, B2, C1
     public var id: String { rawValue }
@@ -33,6 +62,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var secondDefaultLanguage = "ru"
     public var enabledLanguages = ["uk", "ru", "pt-PT", "en", "de"]
     public var model: ClaudeModel = .sonnet
+    /// Preferred AI tool. Used when it works; otherwise the other one is used if that works.
+    public var provider: AIProvider = .claude
+    public var codexEffort: CodexEffort = .low
+    /// Codex model name; empty = Codex's own default.
+    public var codexModel = ""
     public var level: CEFRLevel = .B2
     public var triggerMode: TriggerMode = .eventTap
     public var doublePressMs = 400
@@ -58,6 +92,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         secondDefaultLanguage = v(.secondDefaultLanguage, d.secondDefaultLanguage)
         enabledLanguages = v(.enabledLanguages, d.enabledLanguages)
         model = v(.model, d.model)
+        provider = v(.provider, d.provider)
+        codexEffort = v(.codexEffort, d.codexEffort)
+        codexModel = Self.cleanModelName(v(.codexModel, d.codexModel))
         level = v(.level, d.level)
         triggerMode = v(.triggerMode, d.triggerMode)
         // Stored settings can be rewritten by any program, so values are kept inside the ranges the UI offers:
@@ -73,6 +110,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         wikimediaEnabled = v(.wikimediaEnabled, d.wikimediaEnabled)
         openverseEnabled = v(.openverseEnabled, d.openverseEnabled)
         didInitialLoginRegistration = v(.didInitialLoginRegistration, d.didInitialLoginRegistration)
+    }
+
+    /// A model name goes onto the codex command line, and stored settings can be rewritten by any program:
+    /// only a plain name is kept (letters, digits, `.`, `-`, `_`, `:`; at most 64), anything else means "default".
+    public static func cleanModelName(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok = t.count <= 64 && !t.hasPrefix("-")
+            && t.unicodeScalars.allSatisfy { ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || ".-_:".unicodeScalars.contains($0) }
+        return ok ? t : ""
     }
 
     public var enabled: [Language] { enabledLanguages.compactMap(LanguageRegistry.byId) }

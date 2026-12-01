@@ -113,7 +113,9 @@ final class LineBuffer: @unchecked Sendable {
 final class StderrBuffer: @unchecked Sendable {
     private var data = Data()
     private let lock = NSLock()
-    func append(_ d: Data) { lock.lock(); if data.count < 64_000 { data.append(d) }; lock.unlock() }
+    private let limit: Int
+    init(limit: Int = 64_000) { self.limit = limit }
+    func append(_ d: Data) { lock.lock(); if data.count < limit { data.append(d) }; lock.unlock() }
     var text: String { lock.lock(); defer { lock.unlock() }; return String(decoding: data, as: UTF8.self) }
 }
 
@@ -125,7 +127,7 @@ public struct ClaudeRunner: Sendable {
 
     public func stream(_ req: ClaudeRequest) -> AsyncThrowingStream<ClaudeEvent, Error> {
         AsyncThrowingStream { cont in
-            guard let binary = Tools.claude else { cont.finish(throwing: ClaudeError.cliNotFound); return }
+            guard let binary = Tools.claude else { cont.finish(throwing: ClaudeError.cliNotFound(.claude)); return }
             guard let message = ClaudeRequest.userMessage(req.user) else {
                 cont.finish(throwing: ClaudeError.malformedOutput); return
             }

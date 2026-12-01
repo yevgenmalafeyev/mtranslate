@@ -11,7 +11,7 @@ struct SnippetContext: Sendable {
     let hash: String
 }
 
-/// Limits concurrent claude processes.
+/// Limits concurrent AI processes.
 actor Limiter {
     private var available: Int
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -43,17 +43,17 @@ final class TabJob {
     var elapsed: Double?
     var rateNote: String?
     var detectedLang: String?
-    var model: ClaudeModel
+    let engine: AIEngine
 
     @ObservationIgnored var onLanguage: ((String) -> Void)?
     @ObservationIgnored var onSame: (() -> Void)?
     @ObservationIgnored var task: Task<Void, Never>?
     @ObservationIgnored var timedOut = false
 
-    init(key: String, target: TabTarget, model: ClaudeModel) {
+    init(key: String, target: TabTarget, engine: AIEngine) {
         self.key = key
         self.target = target
-        self.model = model
+        self.engine = engine
     }
 
     var isFinished: Bool {
@@ -120,6 +120,15 @@ final class JobCenter {
     private var cardJobs: [String: CardJob] = [:]
     private let limiter = Limiter(3)
     private var settings: AppSettings { SettingsStore.shared.s }
+    private var engine: AIEngine { ProviderMonitor.shared.engine }
+
+    private func failure(_ error: Error, timedOut: Bool, _ engine: AIEngine, _ what: String) -> ClaudeError {
+        let ce: ClaudeError = timedOut ? .timeout : (error as? ClaudeError) ?? .failed(status: -1, detail: error.localizedDescription)
+        log.error("\(what) failed (\(engine.provider.rawValue)): \(String(describing: ce))")
+        // The tool is gone or logged out: look again, so the next request can use the other one.
+        if ce.isUnavailable { ProviderMonitor.shared.noteUnavailable() }
+        return ce
+    }
 
     func cancelAll() {
         tabJobs.values.forEach { $0.task?.cancel() }
@@ -133,7 +142,7 @@ final class JobCenter {
         let level = settings.level.rawValue
         let key = "\(snippet.hash)|\(target.id)|\(level)"
         if let j = tabJobs[key] { return j }
-        let j = TabJob(key: key, target: target, model: settings.model)
+        let j = TabJob(key: key, target: target, engine: engine)
         tabJobs[key] = j
         let lvl = settings.level
         j.task = Task { [weak self] in
@@ -152,20 +161,20 @@ final class JobCenter {
             j.status = .done
             return
         }
-        guard Tools.claude != nil else { j.status = .failed(.cliNotFound); return }
+        let engine = j.engine
+        guard engine.binary != nil else { j.status = .failed(failure(ClaudeError.cliNotFound(engine.provider), timedOut: false, engine, "tab job")); return }
 
         let tag = Prompts.newTag("snippet")
         let system = switch j.target {
         case .translate(let l): Prompts.translationSystem(target: l, level: level, tag: tag)
         case .mono(let l): Prompts.monoSystem(source: l, level: level, tag: tag)
         }
-        let model = j.model
         let user = Prompts.snippetUser(snippet.text, tag: tag)
         let streaming = settings.streaming
 
         await limiter.acquire()
         let watchdog = Task { [weak j] in
-            try? await Task.sleep(for: .seconds(20))
+            try? await Task.sleep(for: .seconds(engine.firstOutputTimeout))
             if let j, j.status == .loading { j.timedOut = true; j.task?.cancel() }
             try? await Task.sleep(for: .seconds(40))
             if let j, !j.isFinished { j.timedOut = true; j.task?.cancel() }
@@ -195,7 +204,7 @@ final class JobCenter {
         }
 
         do {
-            for try await ev in await ClaudePool.shared.stream(model: model, system: system, user: user, scope: snippet.hash) {
+            for try await ev in await engine.stream(system: system, user: user, scope: snippet.hash) {
                 switch ev {
                 case .text(let t):
                     raw += t
@@ -209,7 +218,7 @@ final class JobCenter {
                         throw ClaudeError.rateLimited(resetsAt: resets)
                     }
                 case .result(let isError, let msg):
-                    if isError { throw ClaudeError.classify(status: 1, text: msg ?? "") }
+                    if isError { throw ClaudeError.classify(status: 1, text: msg ?? "", provider: engine.provider) }
                 }
             }
             apply(parser.finish())
@@ -231,7 +240,7 @@ final class JobCenter {
                     let words = parser.words
                     let translation = parser.cleanTranslation
                     let target = j.target.id
-                    let model = j.model.rawValue
+                    let model = engine.storedName
                     Task.detached {
                         try? await Store.shared.saveTranslation(snippetId: snippet.id, target: target, level: level.rawValue,
                                                                 model: model, translation: translation, words: words)
@@ -246,9 +255,7 @@ final class JobCenter {
                 }
             }
         } catch {
-            let ce: ClaudeError = j.timedOut ? .timeout : (error as? ClaudeError) ?? .failed(status: -1, detail: error.localizedDescription)
-            log.error("tab job failed: \(String(describing: ce))")
-            j.status = .failed(ce)
+            j.status = .failed(failure(error, timedOut: j.timedOut, engine, "tab job"))
         }
         watchdog.cancel()
         await limiter.release()
@@ -297,7 +304,8 @@ final class JobCenter {
            i < card.senses.count {
             j.markContext(i); return
         }
-        guard card.senses.count > 1, Tools.claude != nil else {
+        let engine = self.engine
+        guard card.senses.count > 1, engine.binary != nil else {
             if card.senses.count == 1 { j.markContext(0) }
             return
         }
@@ -306,9 +314,9 @@ final class JobCenter {
         var text = ""
         let tag = Prompts.newTag("data")
         do {
-            for try await ev in await ClaudePool.shared.stream(model: settings.model, system: Prompts.pickSenseSystem(tag: tag),
-                                                              user: Prompts.pickSenseUser(word: j.surface, sentence: j.sentence, senses: card.senses, tag: tag),
-                                                              scope: "card:" + TextTools.hash(j.sentence)) {
+            for try await ev in await engine.stream(system: Prompts.pickSenseSystem(tag: tag),
+                                                    user: Prompts.pickSenseUser(word: j.surface, sentence: j.sentence, senses: card.senses, tag: tag),
+                                                    scope: "card:" + TextTools.hash(j.sentence)) {
                 if case .text(let t) = ev { text += t }
             }
         } catch { return }
@@ -325,14 +333,14 @@ final class JobCenter {
         if let card = try? await store.card(lemma: lemma, sourceLang: src, target: j.target.id) {
             fill(j, card); return
         }
-        guard Tools.claude != nil else { j.status = .failed(.cliNotFound); return }
-        let model = settings.model
+        let engine = self.engine
+        guard engine.binary != nil else { j.status = .failed(failure(ClaudeError.cliNotFound(engine.provider), timedOut: false, engine, "card job")); return }
         let tag = Prompts.newTag("data")
         let system = Prompts.cardSystem(source: j.source, target: j.target, tag: tag)
         let user = Prompts.cardUser(word: j.surface, sentence: j.sentence, tag: tag)
         await limiter.acquire()
         let watchdog = Task { [weak j] in
-            try? await Task.sleep(for: .seconds(20))
+            try? await Task.sleep(for: .seconds(engine.firstOutputTimeout))
             if let j, j.status == .loading { j.timedOut = true; j.task?.cancel() }
             try? await Task.sleep(for: .seconds(45))
             if let j, j.status == .streaming { j.timedOut = true; j.task?.cancel() }
@@ -341,7 +349,7 @@ final class JobCenter {
         var full: String?
         var usedCache = false
         do {
-            loop: for try await ev in await ClaudePool.shared.stream(model: model, system: system, user: user, scope: "card:" + TextTools.hash(j.sentence)) {
+            loop: for try await ev in await engine.stream(system: system, user: user, scope: "card:" + TextTools.hash(j.sentence)) {
                 switch ev {
                 case .text(let t):
                     for e in parser.feed(t) {
@@ -365,7 +373,7 @@ final class JobCenter {
                 case .rateLimit(let status, let resets, _):
                     if !status.hasPrefix("allowed") { throw ClaudeError.rateLimited(resetsAt: resets) }
                 case .result(let isError, let msg):
-                    if isError { throw ClaudeError.classify(status: 1, text: msg ?? "") }
+                    if isError { throw ClaudeError.classify(status: 1, text: msg ?? "", provider: engine.provider) }
                 }
             }
             if usedCache {
@@ -385,7 +393,7 @@ final class JobCenter {
                 j.status = .done
                 let ctx = j.contextSense
                 let sentence = j.sentence
-                let model = settings.model.rawValue
+                let model = engine.storedName
                 let target = j.target.id
                 let surface = j.surface
                 Task.detached {
@@ -398,9 +406,7 @@ final class JobCenter {
                 }
             }
         } catch {
-            let ce: ClaudeError = j.timedOut ? .timeout : (error as? ClaudeError) ?? .failed(status: -1, detail: error.localizedDescription)
-            log.error("card job failed: \(String(describing: ce))")
-            j.status = .failed(ce)
+            j.status = .failed(failure(error, timedOut: j.timedOut, engine, "card job"))
         }
         watchdog.cancel()
         await limiter.release()

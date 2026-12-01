@@ -36,7 +36,7 @@ final class ClaudeSession: @unchecked Sendable {
 
     init(model: ClaudeModel) throws {
         self.model = model
-        guard let binary = Tools.claude else { throw ClaudeError.cliNotFound }
+        guard let binary = Tools.claude else { throw ClaudeError.cliNotFound(.claude) }
         let c = try Tools.start(binary, ClaudeRequest.arguments(model: model, system: systemPrompt),
                                 timeout: Self.maxLifetime,
             onOutput: { [weak self] d in

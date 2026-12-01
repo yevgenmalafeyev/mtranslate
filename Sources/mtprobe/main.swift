@@ -2,6 +2,8 @@ import Foundation
 import mTranslateCore
 
 // Usage: mtprobe "text" [--target ru] [--mono pt] [--card word] [--model sonnet] [--effort low] [--raw]
+//        [--codex [--codex-model NAME]]   (effort low|medium|high applies to Codex too)
+//        mtprobe --check                  (availability check of both tools)
 var args = Array(CommandLine.arguments.dropFirst())
 @MainActor func opt(_ name: String) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
@@ -15,13 +17,27 @@ let card = opt("--card")
 let model = ClaudeModel(rawValue: opt("--model") ?? "sonnet") ?? .sonnet
 let effort = opt("--effort")
 let warm = Int(opt("--warm") ?? "0") ?? 0
+let codexModel = opt("--codex-model") ?? ""
 let raw = args.contains("--raw")
-args.removeAll { $0 == "--raw" }
+let useCodex = args.contains("--codex")
+let check = args.contains("--check")
+args.removeAll { ["--raw", "--codex", "--check"].contains($0) }
+let engine = AIEngine(provider: useCodex ? .codex : .claude, claudeModel: model,
+                      codex: CodexOptions(model: codexModel, effort: effort.flatMap(CodexEffort.init(rawValue:)) ?? .low))
+if check {
+    for p in AIProvider.allCases {
+        let s = Date()
+        let st = await ProviderCheck.check(AIEngine(provider: p, claudeModel: model, codex: engine.codex))
+        print("\(p.rawValue): \(st.summary(p))  [\(String(format: "%.1f", Date().timeIntervalSince(s)))s]")
+    }
+    print("resolved (prefer claude): use \(ProviderCheck.resolve(preferred: .claude, states: [:]).rawValue) before checks")
+    exit(0)
+}
 guard let text = args.first else {
     print("usage: mtprobe \"text\" [--target ru] [--mono pt] [--card word] [--model sonnet] [--effort low] [--raw]")
     exit(2)
 }
-guard Tools.claude != nil else { print("claude not found"); exit(1) }
+guard engine.binary != nil else { print("\(engine.provider.command) not found"); exit(1) }
 
 let t0 = Date()
 func ts() -> String { String(format: "%6.2fs", Date().timeIntervalSince(t0)) }
@@ -60,7 +76,8 @@ var sp = SnippetStreamParser()
 var cp = CardStreamParser()
 var firstDelta: Date?
 do {
-    for try await ev in ClaudeRunner().stream(req) {
+    let events = useCodex ? engine.oneShot(system: system, user: user) : ClaudeRunner().stream(req)
+    for try await ev in events {
         switch ev {
         case .text(let t):
             if firstDelta == nil { firstDelta = Date(); print("[\(ts())] first delta") }
